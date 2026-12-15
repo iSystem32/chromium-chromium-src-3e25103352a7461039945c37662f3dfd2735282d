@@ -1,0 +1,845 @@
+From d706c324ee03d11db02e89c462f8b95299f11e5b Mon Sep 17 00:00:00 2001
+From: Jingyun Liu <jingyun@google.com>
+Date: Thu, 03 Dec 2026 18:40:51 -0800
+Subject: [PATCH] Add ModelId to OnDemandComponent and cleanup ConvertComponentKeyToUmaModelName
+
+- Add ModelId enum and OnDemandComponent.model_id to manifest.proto,
+  with linter guarding against on_device_model_names.{h,cc},
+  manifest_asset_manager.cc, and enums.xml.
+- Persist model_id in the AssetLedger and migrate UMA/control lookups
+  from asset_id string matching to base model
+- Keep ConvertComponentKeyToEnum() as a fallback for legacy manifests
+  and pre-existing ledger entries, to be removed in a followup
+- follow up in https://crrev.com/c/8857013 to migrate ModelUiMetadata
+  off hardcoded mappings
+
+NO_IFTTT=Adding new LINT.IfChange(OnDeviceBaseModelEnum) blocks in this CL.
+
+Bug: 582309438
+Change-Id: I8a9dfbc5703b4c2b83658d58dcbb8c8d00d6fe93
+Reviewed-on: https://chromium-review.googlesource.com/c/chromium/src/+/8821314
+Commit-Queue: Jingyun Liu <jingyun@google.com>
+Reviewed-by: Steven Holte <holte@chromium.org>
+Cr-Commit-Position: refs/heads/main@{#1762315}
+---
+
+diff --git a/chrome/browser/optimization_guide/model_execution/on_device_model_ui_metadata.cc b/chrome/browser/optimization_guide/model_execution/on_device_model_ui_metadata.cc
+index 3895fde..23ecb2a 100644
+--- a/chrome/browser/optimization_guide/model_execution/on_device_model_ui_metadata.cc
++++ b/chrome/browser/optimization_guide/model_execution/on_device_model_ui_metadata.cc
+@@ -130,8 +130,11 @@
+     case OnDeviceBaseModel::kSpeechRecognitionSmallExpert:
+       return u"Gemma 500M";
+     case OnDeviceBaseModel::kUnknown:
++    case OnDeviceBaseModel::kGemma4_4B:
++    case OnDeviceBaseModel::kGemma4_12B:
+     case OnDeviceBaseModel::kClassifier:
+     case OnDeviceBaseModel::kLanguageDetection:
++    case OnDeviceBaseModel::kSpeechRecognitionPolisher:
+     case OnDeviceBaseModel::kLayaEnWint8:
+     case OnDeviceBaseModel::kLayaMlWint8:
+       return std::u16string();
+diff --git a/components/optimization_guide/core/model_execution/configs/manifest_builder.cc b/components/optimization_guide/core/model_execution/configs/manifest_builder.cc
+index 1b2eef2..feae0a8 100644
+--- a/components/optimization_guide/core/model_execution/configs/manifest_builder.cc
++++ b/components/optimization_guide/core/model_execution/configs/manifest_builder.cc
+@@ -17,6 +17,15 @@
+   return component;
+ }
+ 
++proto::OnDemandComponent OnDemandComponent(const std::string& public_key,
++                                           const std::string& target_version,
++                                           proto::ModelId model_id) {
++  proto::OnDemandComponent component =
++      OnDemandComponent(public_key, target_version);
++  component.set_model_id(model_id);
++  return component;
++}
++
+ proto::FileReference FileReference(const std::string& asset_id,
+                                    const std::string& relative_path) {
+   proto::FileReference file_ref;
+diff --git a/components/optimization_guide/core/model_execution/configs/manifest_builder.h b/components/optimization_guide/core/model_execution/configs/manifest_builder.h
+index eecb8ae0..bd4fa61 100644
+--- a/components/optimization_guide/core/model_execution/configs/manifest_builder.h
++++ b/components/optimization_guide/core/model_execution/configs/manifest_builder.h
+@@ -24,6 +24,10 @@
+ proto::OnDemandComponent OnDemandComponent(const std::string& public_key,
+                                            const std::string& target_version);
+ 
++proto::OnDemandComponent OnDemandComponent(const std::string& public_key,
++                                           const std::string& target_version,
++                                           proto::ModelId model_id);
++
+ proto::FileReference FileReference(const std::string& asset_id,
+                                    const std::string& relative_path);
+ 
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
+index 08aef3f..78e1aaf6 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
++++ b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
+@@ -28,6 +28,8 @@
+ 
+ // Keys for the ledger dictionary.
+ constexpr char kAssetIdKey[] = "asset_id";
++// Stores `proto::ModelId` integer values (matching `OnDeviceBaseModel`).
++constexpr char kModelIdKey[] = "model_id";
+ constexpr char kRequestedVersionKey[] = "requested_version";
+ constexpr char kInstallStateKey[] = "install_state";
+ 
+@@ -103,6 +105,10 @@
+   asset_id_ = asset_id;
+ }
+ 
++void AssetLedger::ComponentContext::SetBaseModel(OnDeviceBaseModel base_model) {
++  base_model_ = base_model;
++}
++
+ bool AssetLedger::ComponentContext::SetUninstallComplete() {
+   // A registration could be mid-flight if this was uninstalled externally.
+   // We still expect the new registration to finish in that case.
+@@ -193,6 +199,21 @@
+   if (const std::string* id = value.FindString(kAssetIdKey)) {
+     context.asset_id_ = *id;
+   }
++  std::optional<int> model_id_int = value.FindInt(kModelIdKey);
++  std::optional<OnDeviceBaseModel> base_model =
++      model_id_int ? ConvertIntToBaseModel(*model_id_int) : std::nullopt;
++  if (base_model.has_value() && *base_model != OnDeviceBaseModel::kUnknown) {
++    context.base_model_ = *base_model;
++  } else {
++    // Fallback for persisted ledger entries written before `kModelIdKey` was
++    // stored. Active entries are backfilled on next registration/uninstall, but
++    // already-uninstalled/retired entries are never rewritten on disk; only
++    // `GetModelInstallState()` (used by the on-device AI page action, shipping
++    // alongside this change) reads those entries directly from prefs.
++    // TODO(crbug.com/582309438): Remove once pre-existing ledger entries
++    // without `kModelIdKey` no longer need to be recognized.
++    context.base_model_ = ConvertComponentKeyToEnum(context.asset_id_);
++  }
+   if (const std::string* v = value.FindString(kRequestedVersionKey)) {
+     context.requested_version_ = *v;
+   }
+@@ -214,6 +235,9 @@
+ base::DictValue AssetLedger::ComponentContext::ToValue() const {
+   base::DictValue dict;
+   dict.Set(kAssetIdKey, asset_id_);
++  if (base_model_ != OnDeviceBaseModel::kUnknown) {
++    dict.Set(kModelIdKey, static_cast<int>(base_model_));
++  }
+   dict.Set(kRequestedVersionKey, requested_version_);
+   dict.Set(kInstallStateKey, static_cast<int>(install_state_));
+   return dict;
+@@ -298,7 +322,7 @@
+       continue;
+     }
+     ComponentContext context = ComponentContext::FromValue(*dict);
+-    if (ConvertComponentKeyToEnum(context.asset_id()) != model) {
++    if (context.base_model() != model) {
+       continue;
+     }
+     if (context.install_state() == ModelInstallState::kInstalled) {
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h
+index 0b913467..bdca13de 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h
++++ b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.h
+@@ -73,6 +73,7 @@
+     }
+ 
+     std::string asset_id() const { return asset_id_; }
++    OnDeviceBaseModel base_model() const { return base_model_; }
+     std::string requested_version() const { return requested_version_; }
+     ModelInstallState install_state() const { return install_state_; }
+     ComponentState state() const { return state_; }
+@@ -88,8 +89,10 @@
+     mojom::BrokerAssetInfoPtr ToBrokerAssetInfo(
+         const proto::OnDemandComponent* target) const;
+ 
+-    // Sets the ID used in the current manifest for this asset.
++    // Sets the ID and base model enum used in the current manifest for this
++    // asset.
+     void SetAssetId(const std::string& asset_id);
++    void SetBaseModel(OnDeviceBaseModel base_model);
+ 
+     // ComponentState transitions methods:
+     // Resets the context after the component was uninstalled (or unregistered by
+@@ -108,6 +111,7 @@
+    private:
+     // Persistent state (saved to prefs)
+     std::string asset_id_;  // Associated asset ID from manifest.
++    OnDeviceBaseModel base_model_ = OnDeviceBaseModel::kUnknown;
+     std::string requested_version_;
+     ModelInstallState install_state_ = ModelInstallState::kNeverInstalled;
+ 
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc
+index 9db1f7cc..4b8f95b 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc
++++ b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc
+@@ -35,6 +35,7 @@
+ #include "components/optimization_guide/core/model_execution/on_device_model_download_progress_manager.h"
+ #include "components/optimization_guide/core/model_execution/on_device_model_names.h"
+ #include "components/optimization_guide/core/model_execution/on_device_prefs.h"
++#include "components/optimization_guide/proto/manifest.pb.h"
+ #include "components/optimization_guide/public/mojom/model_broker_debug.mojom.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/update_client/crx_update_item.h"
+@@ -185,6 +186,56 @@
+   }
+ }
+ 
++// LINT.IfChange(OnDeviceBaseModelEnum)
++OnDeviceBaseModel ConvertProtoToBaseModel(proto::ModelId model_id) {
++  switch (model_id) {
++    case proto::MODEL_ID_V3_NANO_CPU:
++      return OnDeviceBaseModel::kV3NanoCpu;
++    case proto::MODEL_ID_V3_NANO_GPU:
++      return OnDeviceBaseModel::kV3NanoGpu;
++    case proto::MODEL_ID_GEMMA_4:
++      return OnDeviceBaseModel::kGemma4;
++    case proto::MODEL_ID_GEMMA_4_4B:
++      return OnDeviceBaseModel::kGemma4_4B;
++    case proto::MODEL_ID_GEMMA_4_12B:
++      return OnDeviceBaseModel::kGemma4_12B;
++    case proto::MODEL_ID_CLASSIFIER:
++      return OnDeviceBaseModel::kClassifier;
++    case proto::MODEL_ID_LANGUAGE_DETECTION:
++      return OnDeviceBaseModel::kLanguageDetection;
++    case proto::MODEL_ID_PROOFREADER_SMALL_EXPERT:
++      return OnDeviceBaseModel::kProofreaderSmallExpert;
++    case proto::MODEL_ID_SPEECH_RECOGNITION_SMALL_EXPERT:
++      return OnDeviceBaseModel::kSpeechRecognitionSmallExpert;
++    case proto::MODEL_ID_SPEECH_RECOGNITION_POLISHER:
++      return OnDeviceBaseModel::kSpeechRecognitionPolisher;
++    case proto::MODEL_ID_SUMMARIZER_SMALL_EXPERT:
++      return OnDeviceBaseModel::kSummarizerSmallExpert;
++    case proto::MODEL_ID_LAYA_EN_WINT8:
++      return OnDeviceBaseModel::kLayaEnWint8;
++    case proto::MODEL_ID_LAYA_ML_WINT8:
++      return OnDeviceBaseModel::kLayaMlWint8;
++    case proto::MODEL_ID_UNSPECIFIED:
++    default:
++      return OnDeviceBaseModel::kUnknown;
++  }
++}
++// LINT.ThenChange(//components/optimization_guide/proto/manifest.proto:OnDeviceBaseModelEnum)
++
++// Resolves the OnDeviceBaseModel for a manifest component, preferring the
++// explicit `component.model_id()` field and falling back to `asset_id` for
++// legacy manifests.
++// TODO(crbug.com/582309438): Remove once a new manifest is synced; callers
++// should use `ConvertProtoToBaseModel` directly.
++OnDeviceBaseModel GetBaseModelForComponent(
++    const std::string& asset_id,
++    const proto::OnDemandComponent& component) {
++  if (component.model_id() != proto::MODEL_ID_UNSPECIFIED) {
++    return ConvertProtoToBaseModel(component.model_id());
++  }
++  return ConvertComponentKeyToEnum(asset_id);
++}
++
+ }  // namespace
+ 
+ ManifestAssetManager::ManifestAssetManager(
+@@ -237,16 +288,17 @@
+       /*user_visible=*/false);
+ }
+ 
+-void ManifestAssetManager::RecordRegistrationMode(const std::string& asset_id,
+-                                                  RegistrationMode mode) const {
++void ManifestAssetManager::RecordRegistrationMode(
++    const ComponentContext& context,
++    RegistrationMode mode) const {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  if (!IsBaseModelAsset(factory_->manifest(), asset_id)) {
++  if (!IsBaseModelAsset(factory_->manifest(), context.asset_id())) {
+     return;
+   }
+   base::UmaHistogramEnumeration(
+       base::StrCat({"OptimizationGuide.ModelExecution."
+                     "OnDeviceModelRegistrationMode.",
+-                    ConvertComponentKeyToUmaModelName(asset_id)}),
++                    ConvertBaseModelToUmaModelName(context.base_model())}),
+       mode);
+ }
+ 
+@@ -268,7 +320,7 @@
+     return;
+   }
+   std::string model_name =
+-      ConvertComponentKeyToUmaModelName(context->asset_id());
++      ConvertBaseModelToUmaModelName(context->base_model());
+   base::UmaHistogramEnumeration(
+       base::StrCat({"OptimizationGuide.ModelExecution."
+                     "OnDeviceModelUpdateAttemptOutcome.",
+@@ -394,13 +446,17 @@
+        factory_->manifest().GetAssets().on_demand_components()) {
+     ComponentContext& context =
+         *ledger_.GetOrCreateContext(component.public_key());
+-    if (context.asset_id() != asset_id &&
++    OnDeviceBaseModel base_model =
++        GetBaseModelForComponent(asset_id, component);
++    if ((context.asset_id() != asset_id ||
++         context.base_model() != base_model) &&
+         (context.NeedsCleanup() ||
+          context.install_state() !=
+              OnDeviceModelControl::ModelInstallState::kNeverInstalled)) {
+       keys_to_save.push_back(component.public_key());
+     }
+     context.SetAssetId(asset_id);
++    context.SetBaseModel(base_model);
+   }
+   if (!keys_to_save.empty()) {
+     ledger_.SaveContexts(keys_to_save);
+@@ -447,7 +503,7 @@
+   }
+   for (const auto& [asset_id, component] :
+        factory_->manifest().GetAssets().on_demand_components()) {
+-    if (ConvertComponentKeyToEnum(asset_id) != base_model ||
++    if (GetBaseModelForComponent(asset_id, component) != base_model ||
+         ComputeModelStatus(ledger_.GetContext(component.public_key()),
+                            component) !=
+             OnDeviceModelControl::ModelStatus::kDownloadable) {
+@@ -469,7 +525,7 @@
+   bool any_uninstalled = false;
+   for (const auto& [asset_id, component] :
+        factory_->manifest().GetAssets().on_demand_components()) {
+-    if (ConvertComponentKeyToEnum(asset_id) != base_model ||
++    if (GetBaseModelForComponent(asset_id, component) != base_model ||
+         ComputeModelStatus(ledger_.GetContext(component.public_key()),
+                            component) !=
+             OnDeviceModelControl::ModelStatus::kReady) {
+@@ -544,7 +600,7 @@
+   // (e.g. classifier, adaptations) downloads do not dilute staging-space
+   // metrics.
+   if (!IsBaseModelAsset(factory_->manifest(), context.asset_id()) ||
+-      GetOnDeviceModelCategory(ConvertComponentKeyToEnum(context.asset_id())) !=
++      GetOnDeviceModelCategory(context.base_model()) !=
+           OnDeviceModelCategory::kGeneralPurpose) {
+     return;
+   }
+@@ -666,7 +722,7 @@
+   }
+   base::UmaHistogramEnumeration(
+       "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason." +
+-          ConvertComponentKeyToUmaModelName(context.asset_id()),
++          ConvertBaseModelToUmaModelName(context.base_model()),
+       log_reason);
+   return log_reason;
+ }
+@@ -764,15 +820,13 @@
+     if (context.state() == ComponentState::kRegistered) {
+       if (ShouldRequestForegroundDownload(context)) {
+         context.SetOnDemandDownloading();
+-        RecordRegistrationMode(context.asset_id(),
+-                               RegistrationMode::kForegroundOnDemand);
++        RecordRegistrationMode(context, RegistrationMode::kForegroundOnDemand);
+         // This doesn't change a persistent state, so it's okay to not save.
+         delegate_->RequestUpdate(public_key,
+                                  /*is_background=*/false);
+       } else if (!context.passive_registration_logged()) {
+         context.set_passive_registration_logged();
+-        RecordRegistrationMode(context.asset_id(),
+-                               RegistrationMode::kPassiveBackground);
++        RecordRegistrationMode(context, RegistrationMode::kPassiveBackground);
+       }
+       continue;
+     }
+@@ -810,8 +864,7 @@
+   if (component) {
+     UpdateRegistrations();
+   }
+-  const OnDeviceBaseModel model_enum =
+-      ConvertComponentKeyToEnum(context->asset_id());
++  const OnDeviceBaseModel model_enum = context->base_model();
+   if (was_installed && model_enum != OnDeviceBaseModel::kUnknown) {
+     model_observers_->Notify(
+         &OnDeviceModelControl::Observer::OnModelUninstalled, model_enum);
+@@ -838,7 +891,7 @@
+   base::UmaHistogramBoolean(
+       "OptimizationGuide.ModelExecution."
+       "OnDeviceModelInstalledAtRegistrationTime." +
+-          ConvertComponentKeyToUmaModelName(context->asset_id()),
++          ConvertBaseModelToUmaModelName(context->base_model()),
+       is_already_installed);
+ 
+   const proto::OnDemandComponent* component =
+@@ -880,7 +933,7 @@
+     ledger_.SaveContexts({public_key});
+   }
+ 
+-  OnDeviceBaseModel model_enum = ConvertComponentKeyToEnum(context->asset_id());
++  OnDeviceBaseModel model_enum = context->base_model();
+   base::UmaHistogramEnumeration(
+       "OptimizationGuide.OnDeviceModel.InstalledModel", model_enum);
+   if (is_new_installation) {
+@@ -910,7 +963,7 @@
+   base::UmaHistogramEnumeration(
+       base::StrCat({"OptimizationGuide.ModelExecution."
+                     "OnDeviceModelOnDemandUpdateResult.",
+-                    ConvertComponentKeyToUmaModelName(context->asset_id())}),
++                    ConvertBaseModelToUmaModelName(context->base_model())}),
+       error);
+ }
+ 
+@@ -1008,15 +1061,16 @@
+ 
+   for (const auto& [_, recipe] : manifest.GetRecipes().base_models()) {
+     const Manifest::AssetId& asset_id = recipe.weights_file().asset_id();
+-    OnDeviceBaseModel base_model = ConvertComponentKeyToEnum(asset_id);
+-    if (base_model == OnDeviceBaseModel::kUnknown ||
+-        models_by_base_model.contains(base_model)) {
+-      continue;
+-    }
+     const proto::OnDemandComponent* component = manifest.GetAssetById(asset_id);
+     if (!component) {
+       continue;
+     }
++    OnDeviceBaseModel base_model =
++        GetBaseModelForComponent(asset_id, *component);
++    if (base_model == OnDeviceBaseModel::kUnknown ||
++        models_by_base_model.contains(base_model)) {
++      continue;
++    }
+     const ComponentContext* context =
+         ledger_.GetContext(component->public_key());
+     OnDeviceModelControl::ModelStatus status =
+@@ -1025,13 +1079,14 @@
+         status == OnDeviceModelControl::ModelStatus::kReady
+             ? *context->install_dir()
+             : base::FilePath();
+-    models_by_base_model.emplace(
+-        base_model, std::make_pair(
+-                        OnDeviceModelControl::ModelInfo{
+-                            .base_model = base_model,
+-                            .status = status,
+-                        },
+-                        std::move(install_dir)));
++    models_by_base_model.emplace(base_model,
++                                 std::make_pair(
++                                     OnDeviceModelControl::ModelInfo{
++                                         .base_model = base_model,
++                                         .status = status,
++                                         .size_bytes = 0,
++                                     },
++                                     std::move(install_dir)));
+   }
+ 
+   std::vector<std::pair<OnDeviceModelControl::ModelInfo, base::FilePath>>
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h
+index bb1d22c..079dfd1 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h
++++ b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.h
+@@ -237,7 +237,7 @@
+ 
+   bool IsEvictionEnabled() const;
+ 
+-  void RecordRegistrationMode(const std::string& asset_id,
++  void RecordRegistrationMode(const ComponentContext& context,
+                               RegistrationMode mode) const;
+   void RecordEvictableAssetsCount() const;
+   Manifest::UninstallReason RecordUninstallReason(
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager_unittest.cc b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager_unittest.cc
+index 47aca017..ab8fc1f5 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager_unittest.cc
++++ b/components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager_unittest.cc
+@@ -2034,6 +2034,115 @@
+   EXPECT_GT(models[0].size_bytes, 0u);
+ }
+ 
++TEST_F(ManifestAssetManagerTest, ReadsManifestModelId) {
++  DummyAsset explicit_asset =
++      DummyAsset::For("proofreader").WithAssetId("custom_proofreader_asset");
++  DummyAsset future_enum_asset =
++      DummyAsset::For("prompt_api").WithAssetId("nano_v3_gpu_component");
++
++  MakeAssetInstallable(explicit_asset);
++  MakeAssetInstallable(future_enum_asset);
++
++  ManifestBuilder builder;
++  builder.Add(
++      explicit_asset.asset_id,
++      OnDemandComponent(explicit_asset.public_key, explicit_asset.version,
++                        proto::MODEL_ID_PROOFREADER_SMALL_EXPERT));
++  // An unrecognized future open-enum model_id must resolve to kUnknown rather
++  // than falling back to legacy asset_id string matching.
++  builder.Add(
++      future_enum_asset.asset_id,
++      OnDemandComponent(future_enum_asset.public_key, future_enum_asset.version,
++                        static_cast<proto::ModelId>(999)));
++
++  builder.Add(
++      "explicit_recipe",
++      BaseModelRecipe(
++          FileReference(explicit_asset.asset_id, "weights.bin"),
++          BaseModelRecipeArgs(
++              proto::BaseModelRecipe::BACKEND_TYPE_GPU,
++              proto::BaseModelRecipe::PERFORMANCE_HINT_FASTEST_INFERENCE, {},
++              100)));
++  builder.Add("future_enum_recipe",
++              BaseModelRecipe(
++                  FileReference(future_enum_asset.asset_id, "weights.bin"),
++                  BaseModelRecipeArgs(
++                      proto::BaseModelRecipe::BACKEND_TYPE_GPU,
++                      proto::BaseModelRecipe::PERFORMANCE_HINT_HIGHEST_QUALITY,
++                      {}, 100)));
++
++  builder.Add("explicit_solution",
++              SolutionRecipe("explicit_recipe",
++                             FileReference("manifest", "config.pb")));
++  builder.Add("future_enum_solution",
++              SolutionRecipe("future_enum_recipe",
++                             FileReference("manifest", "config.pb")));
++
++  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "proofreader"},
++              "explicit_solution");
++  builder.Add(DeviceUseCase{DeviceCategory::kGpuHighTier, "prompt_api"},
++              "future_enum_solution");
++
++  auto manifest_component =
++      std::make_unique<ManifestComponentDirectory>(builder.Build());
++  manifest_component->Add("config.pb", proto::SolutionConfig());
++  component_state_.UpdateManifest(std::move(manifest_component));
++
++  usage_tracker_.RaisePriority("proofreader",
++                               UsageTracker::Priority::kUserBlocking);
++  usage_tracker_.RaisePriority("prompt_api",
++                               UsageTracker::Priority::kUserBlocking);
++
++  base::HistogramTester histogram_tester;
++  Startup();
++  EXPECT_TRUE(
++      component_state_.WaitForRegistration(explicit_asset.ToInstallTarget()));
++  EXPECT_TRUE(component_state_.WaitForRegistration(
++      future_enum_asset.ToInstallTarget()));
++
++  base::test::TestFuture<std::vector<OnDeviceModelControl::ModelInfo>> future;
++  manifest_broker_state_->GetModels(future.GetCallback());
++  EXPECT_THAT(future.Take(),
++              testing::ElementsAre(testing::AllOf(
++                  testing::Field(&OnDeviceModelControl::ModelInfo::base_model,
++                                 OnDeviceBaseModel::kProofreaderSmallExpert),
++                  testing::Field(&OnDeviceModelControl::ModelInfo::status,
++                                 OnDeviceModelControl::ModelStatus::kReady))));
++
++  histogram_tester.ExpectBucketCount(
++      "OptimizationGuide.OnDeviceModel.InstalledModel",
++      OnDeviceBaseModel::kProofreaderSmallExpert, 1);
++  histogram_tester.ExpectBucketCount(
++      "OptimizationGuide.OnDeviceModel.InstalledModel",
++      OnDeviceBaseModel::kUnknown, 1);
++  histogram_tester.ExpectBucketCount(
++      "OptimizationGuide.OnDeviceModel.InstalledModel",
++      OnDeviceBaseModel::kV3NanoGpu, 0);
++
++  // Update attempt telemetry uses the manifest `model_id` rather than the
++  // arbitrary `asset_id`.
++  component_state_.SendUpdateEvent(explicit_asset.public_key,
++                                   update_client::ComponentState::kUpToDate);
++  histogram_tester.ExpectUniqueSample(
++      "OptimizationGuide.ModelExecution.OnDeviceModelUpdateAttemptOutcome."
++      "ProofreaderSmallExpert",
++      ManifestAssetManager::UpdateAttemptOutcome::kUpToDate, 1);
++
++  // Uninstalling and reinstalling work via manifest `model_id`.
++  manifest_broker_state_->UninstallCapability(
++      OnDeviceBaseModel::kProofreaderSmallExpert);
++  EXPECT_TRUE(component_state_.WaitForUninstall(explicit_asset.public_key));
++  histogram_tester.ExpectUniqueSample(
++      "OptimizationGuide.ModelExecution.OnDeviceModelUninstallReason."
++      "ProofreaderSmallExpert",
++      Manifest::UninstallReason::kUserRequested, 1);
++
++  manifest_broker_state_->InstallCapability(
++      OnDeviceBaseModel::kProofreaderSmallExpert);
++  EXPECT_TRUE(
++      component_state_.WaitForRegistration(explicit_asset.ToInstallTarget()));
++}
++
+ class TestModelControlObserver : public OnDeviceModelControl::Observer {
+  public:
+   // OnDeviceModelControl::Observer:
+@@ -2185,6 +2294,11 @@
+                base::DictValue()
+                    .Set("asset_id", "gemma4_component")
+                    .Set("requested_version", "uninstalling"))
++          .Set("reserved_key",
++               base::DictValue()
++                   .Set("asset_id", "proofreader_small_expert_model_component")
++                   .Set("model_id", 1)
++                   .Set("requested_version", "1.0"))
+           .Set("adapt_key", base::DictValue()
+                                 .Set("asset_id", "compose_adaptation_component")
+                                 .Set("requested_version", "1.0")));
+@@ -2201,6 +2315,10 @@
+   EXPECT_EQ(ModelInstallState::kNeverInstalled,
+             ManifestAssetManager::GetModelInstallState(
+                 prefs, OnDeviceBaseModel::kGemma4));
++  // Reserved proto enum values (1..4) are ignored and fall back to `asset_id`.
++  EXPECT_EQ(ModelInstallState::kInstalled,
++            ManifestAssetManager::GetModelInstallState(
++                prefs, OnDeviceBaseModel::kProofreaderSmallExpert));
+   EXPECT_EQ(ModelInstallState::kNeverInstalled,
+             ManifestAssetManager::GetModelInstallState(
+                 prefs, OnDeviceBaseModel::kUnknown));
+@@ -2594,7 +2712,8 @@
+   const std::string registration_histogram =
+       base::StrCat({"OptimizationGuide.ModelExecution."
+                     "OnDeviceModelInstalledAtRegistrationTime.",
+-                    ConvertComponentKeyToUmaModelName(asset.asset_id)});
++                    ConvertBaseModelToUmaModelName(
++                        ConvertComponentKeyToEnum(asset.asset_id))});
+   if (test_case.expect_recorded) {
+     ASSERT_TRUE(base::test::RunUntil([&]() {
+       return histogram_tester.GetBucketCount(
+diff --git a/components/optimization_guide/core/model_execution/model_broker_client.cc b/components/optimization_guide/core/model_execution/model_broker_client.cc
+index c9d4d3e..0e497427 100644
+--- a/components/optimization_guide/core/model_execution/model_broker_client.cc
++++ b/components/optimization_guide/core/model_execution/model_broker_client.cc
+@@ -31,6 +31,10 @@
+ 
+ namespace {
+ 
++// TODO(crbug.com/582309438): Pass `OnDeviceBaseModel` directly on
++// `mojom::ModelSolutionConfig` from `ManifestSolutionFactory` instead of
++// string-matching `base_model_name` via `ConvertComponentKeyToEnum()`, keeping
++// `model_versions`'s `base_model_name` unchanged for MQLS telemetry.
+ OnDeviceBaseModel GetBaseModelFromVersions(
+     const proto::OnDeviceModelVersions& versions) {
+   return ConvertComponentKeyToEnum(versions.on_device_model_service_version()
+diff --git a/components/optimization_guide/core/model_execution/on_device_model_names.cc b/components/optimization_guide/core/model_execution/on_device_model_names.cc
+index 17dcd40..a8f7e157c 100644
+--- a/components/optimization_guide/core/model_execution/on_device_model_names.cc
++++ b/components/optimization_guide/core/model_execution/on_device_model_names.cc
+@@ -15,6 +15,10 @@
+       return "V3NanoGpu";
+     case OnDeviceBaseModel::kGemma4:
+       return "Gemma4";
++    case OnDeviceBaseModel::kGemma4_4B:
++      return "Gemma4_4B";
++    case OnDeviceBaseModel::kGemma4_12B:
++      return "Gemma4_12B";
+     case OnDeviceBaseModel::kClassifier:
+       return "Classifier";
+     case OnDeviceBaseModel::kLanguageDetection:
+@@ -23,6 +27,8 @@
+       return "ProofreaderSmallExpert";
+     case OnDeviceBaseModel::kSpeechRecognitionSmallExpert:
+       return "SpeechRecognitionSmallExpert";
++    case OnDeviceBaseModel::kSpeechRecognitionPolisher:
++      return "SpeechRecognitionPolisher";
+     case OnDeviceBaseModel::kSummarizerSmallExpert:
+       return "SummarizerSmallExpert";
+     case OnDeviceBaseModel::kLayaEnWint8:
+@@ -35,6 +41,35 @@
+ }
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/optimization/histograms.xml:OnDeviceBaseModelName)
+ 
++// LINT.IfChange(OnDeviceBaseModelEnum)
++std::optional<OnDeviceBaseModel> ConvertIntToBaseModel(int value) {
++  switch (value) {
++    case static_cast<int>(OnDeviceBaseModel::kUnknown):
++    case static_cast<int>(OnDeviceBaseModel::kV3NanoCpu):
++    case static_cast<int>(OnDeviceBaseModel::kV3NanoGpu):
++    case static_cast<int>(OnDeviceBaseModel::kGemma4):
++    case static_cast<int>(OnDeviceBaseModel::kGemma4_4B):
++    case static_cast<int>(OnDeviceBaseModel::kGemma4_12B):
++    case static_cast<int>(OnDeviceBaseModel::kClassifier):
++    case static_cast<int>(OnDeviceBaseModel::kLanguageDetection):
++    case static_cast<int>(OnDeviceBaseModel::kProofreaderSmallExpert):
++    case static_cast<int>(OnDeviceBaseModel::kSpeechRecognitionSmallExpert):
++    case static_cast<int>(OnDeviceBaseModel::kSpeechRecognitionPolisher):
++    case static_cast<int>(OnDeviceBaseModel::kSummarizerSmallExpert):
++    case static_cast<int>(OnDeviceBaseModel::kLayaEnWint8):
++    case static_cast<int>(OnDeviceBaseModel::kLayaMlWint8):
++      return static_cast<OnDeviceBaseModel>(value);
++    default:
++      return std::nullopt;
++  }
++}
++// LINT.ThenChange(//components/optimization_guide/core/model_execution/on_device_model_names.h:OnDeviceBaseModelEnum)
++
++// TODO(crbug.com/582309438): Remove hardcoded lookup once a new manifest
++// populating `OnDemandComponent::model_id` is synced,
++// `GetBaseModelFromVersions()` in `model_broker_client.cc` reads
++// `OnDeviceBaseModel` directly from `mojom::ModelSolutionConfig`, and
++// pre-existing ledger entries without `model_id` no longer need a fallback.
+ OnDeviceBaseModel ConvertComponentKeyToEnum(const std::string& key) {
+   if (key == "nano_v3_gpu_component") {
+     return OnDeviceBaseModel::kV3NanoGpu;
+@@ -61,10 +96,8 @@
+   }
+ }
+ 
+-std::string ConvertComponentKeyToUmaModelName(const std::string& key) {
+-  return ConvertBaseModelToUmaModelName(ConvertComponentKeyToEnum(key));
+-}
+-
++// TODO(crbug.com/582309438): Remove once a new manifest populating
++// `OnDemandComponent::ui_metadata` is synced.
+ std::optional<OnDeviceModelCategory> GetOnDeviceModelCategory(
+     OnDeviceBaseModel base_model) {
+   switch (base_model) {
+@@ -79,8 +112,11 @@
+     case OnDeviceBaseModel::kSpeechRecognitionSmallExpert:
+       return OnDeviceModelCategory::kLiveTranscription;
+     case OnDeviceBaseModel::kUnknown:
++    case OnDeviceBaseModel::kGemma4_4B:
++    case OnDeviceBaseModel::kGemma4_12B:
+     case OnDeviceBaseModel::kClassifier:
+     case OnDeviceBaseModel::kLanguageDetection:
++    case OnDeviceBaseModel::kSpeechRecognitionPolisher:
+     case OnDeviceBaseModel::kLayaEnWint8:
+     case OnDeviceBaseModel::kLayaMlWint8:
+       return std::nullopt;
+diff --git a/components/optimization_guide/core/model_execution/on_device_model_names.h b/components/optimization_guide/core/model_execution/on_device_model_names.h
+index 0c0e9f6..5605bf9 100644
+--- a/components/optimization_guide/core/model_execution/on_device_model_names.h
++++ b/components/optimization_guide/core/model_execution/on_device_model_names.h
+@@ -33,29 +33,35 @@
+   kSummarizerSmallExpert = 12,
+   kLayaEnWint8 = 13,
+   kLayaMlWint8 = 14,
+-  kMaxValue = kLayaMlWint8,
++  kGemma4_4B = 15,
++  kGemma4_12B = 16,
++  kSpeechRecognitionPolisher = 17,
++  kMaxValue = kSpeechRecognitionPolisher,
+ };
+-// LINT.ThenChange(//tools/metrics/histograms/metadata/optimization/enums.xml:OnDeviceBaseModelEnum)
++// LINT.ThenChange(
++//     //tools/metrics/histograms/metadata/optimization/enums.xml:OnDeviceBaseModelEnum,
++//     //components/optimization_guide/proto/manifest.proto:OnDeviceBaseModelEnum,
++//     //components/optimization_guide/core/model_execution/on_device_model_names.cc:OnDeviceBaseModelEnum,
++//     //components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc:OnDeviceBaseModelEnum
++// )
+ 
+ // Converts an OnDeviceBaseModel enum to the UMA BaseModel variant name.
+ // These must remain in sync with BaseModel variants in
+ // tools/metrics/histograms/metadata/optimization/histograms.xml.
+-// TODO(crbug.com/582309438): Move model metadata (including logging/UMA enums
+-// and names) into the manifest as explicit data.
+ std::string ConvertBaseModelToUmaModelName(OnDeviceBaseModel base_model);
+ 
+-// Converts a component key string (from manifest) to the OnDeviceBaseModel
+-// enum.
+-// TODO(crbug.com/582309438): Move model metadata into the manifest
+-// as explicit data.
+-OnDeviceBaseModel ConvertComponentKeyToEnum(const std::string& key);
++// Converts an integer to OnDeviceBaseModel if it matches a valid enumerator,
++// or std::nullopt otherwise (including reserved values 1..4).
++std::optional<OnDeviceBaseModel> ConvertIntToBaseModel(int value);
+ 
+-// Converts a component key to the UMA BaseModel variant name.
+-// These must remain in sync with BaseModel variants in
+-// tools/metrics/histograms/metadata/optimization/histograms.xml.
+-// TODO(crbug.com/582309438): Move model metadata (including
+-// logging/UMA enums and names) into the manifest as explicit data.
+-std::string ConvertComponentKeyToUmaModelName(const std::string& key);
++// Converts a component key string (from manifest) to the OnDeviceBaseModel
++// enum. Used as a fallback when `OnDemandComponent::model_id` is not set.
++// TODO(crbug.com/582309438): Remove once all manifests populate
++// `OnDemandComponent::model_id`, `GetBaseModelFromVersions()` in
++// `model_broker_client.cc` is migrated to receive `OnDeviceBaseModel` via
++// `mojom::ModelSolutionConfig`, and pre-existing ledger entries without
++// `model_id` no longer need to be recognized.
++OnDeviceBaseModel ConvertComponentKeyToEnum(const std::string& key);
+ 
+ // User-visible grouping of base models. Models that are not mapped to a
+ // category return std::nullopt and are hidden from user-facing surfaces until
+@@ -70,11 +76,10 @@
+ };
+ // LINT.ThenChange(//chrome/browser/resources/settings/ai_page/on_device_ai_browser_proxy.ts:OnDeviceModelCategory)
+ 
+-// Returns the user-visible category for `base_model`, or std::nullopt if the
+-// model should be hidden from user-facing surfaces (e.g. unapproved Dev Trial
+-// models, shared safety/language-detection models).
+-// TODO(crbug.com/582309438): Move model category metadata into the
+-// manifest as explicit data.
++// Returns the hardcoded user-visible category for `base_model`, or
++// std::nullopt if the model should be hidden from user-facing surfaces.
++// TODO(crbug.com/582309438): Move model UI categories into the manifest as
++// explicit data.
+ std::optional<OnDeviceModelCategory> GetOnDeviceModelCategory(
+     OnDeviceBaseModel base_model);
+ 
+diff --git a/components/optimization_guide/proto/manifest.proto b/components/optimization_guide/proto/manifest.proto
+index 96a4ba5..20bd5aac 100644
+--- a/components/optimization_guide/proto/manifest.proto
++++ b/components/optimization_guide/proto/manifest.proto
+@@ -20,12 +20,42 @@
+ // should only define a single object with a given name, even across different
+ // types of objects.
+ 
++// Identifies a model component for UMA histograms and `OnDeviceModelControl`.
++// Values match InstalledModel in
++// tools/metrics/histograms/metadata/optimization/enums.xml.
++// LINT.IfChange(OnDeviceBaseModelEnum)
++enum ModelId {
++  MODEL_ID_UNSPECIFIED = 0;
++  reserved 1 to 4;
++  MODEL_ID_V3_NANO_CPU = 5;
++  MODEL_ID_V3_NANO_GPU = 6;
++  MODEL_ID_GEMMA_4 = 7;
++  MODEL_ID_CLASSIFIER = 8;
++  MODEL_ID_LANGUAGE_DETECTION = 9;
++  MODEL_ID_PROOFREADER_SMALL_EXPERT = 10;
++  MODEL_ID_SPEECH_RECOGNITION_SMALL_EXPERT = 11;
++  MODEL_ID_SUMMARIZER_SMALL_EXPERT = 12;
++  MODEL_ID_LAYA_EN_WINT8 = 13;
++  MODEL_ID_LAYA_ML_WINT8 = 14;
++  MODEL_ID_GEMMA_4_4B = 15;
++  MODEL_ID_GEMMA_4_12B = 16;
++  MODEL_ID_SPEECH_RECOGNITION_POLISHER = 17;
++}
++// LINT.ThenChange(
++//     //components/optimization_guide/core/model_execution/on_device_model_names.h:OnDeviceBaseModelEnum,
++//     //components/optimization_guide/core/model_execution/manifest_broker/manifest_asset_manager.cc:OnDeviceBaseModelEnum
++// )
++
+ // An asset that can be requested from components updater.
+ message OnDemandComponent {
+   // The public key of the component.
+   string public_key = 1;
+   // The target version of the component.
+   string target_version = 2;
++  // Identity of the component for UMA histograms and `OnDeviceModelControl`.
++  // If unset, download and execution still work, but UMA logs under `Unknown`
++  // and the component is ignored by `OnDeviceModelControl`.
++  ModelId model_id = 3;
+ }
+ 
+ // Defines the set of additional assets the client can request as needed.
+diff --git a/tools/metrics/histograms/metadata/optimization/enums.xml b/tools/metrics/histograms/metadata/optimization/enums.xml
+index 97cd6c3..8623519 100644
+--- a/tools/metrics/histograms/metadata/optimization/enums.xml
++++ b/tools/metrics/histograms/metadata/optimization/enums.xml
+@@ -141,6 +141,9 @@
+   <int value="12" label="SummarizerSmallExpert"/>
+   <int value="13" label="LayaEnWint8"/>
+   <int value="14" label="LayaMlWint8"/>
++  <int value="15" label="Gemma4_4B"/>
++  <int value="16" label="Gemma4_12B"/>
++  <int value="17" label="SpeechRecognitionPolisher"/>
+ </enum>
+ 
+ <!-- LINT.ThenChange(//components/optimization_guide/core/model_execution/on_device_model_names.h:OnDeviceBaseModelEnum) -->
+diff --git a/tools/metrics/histograms/metadata/optimization/histograms.xml b/tools/metrics/histograms/metadata/optimization/histograms.xml
+index be07d80..63337c8 100644
+--- a/tools/metrics/histograms/metadata/optimization/histograms.xml
++++ b/tools/metrics/histograms/metadata/optimization/histograms.xml
+@@ -40,11 +40,15 @@
+ <variants name="BaseModel">
+   <variant name="Classifier" summary="Classifier base model"/>
+   <variant name="Gemma4" summary="Gemma4 base model"/>
++  <variant name="Gemma4_4B" summary="Gemma4 4B base model"/>
++  <variant name="Gemma4_12B" summary="Gemma4 12B base model"/>
+   <variant name="LanguageDetection" summary="Language Detection base model"/>
+   <variant name="LayaEnWint8" summary="Laya EN Wint8 base model"/>
+   <variant name="LayaMlWint8" summary="Laya ML Wint8 base model"/>
+   <variant name="ProofreaderSmallExpert"
+       summary="Proofreader Small Expert base model"/>
++  <variant name="SpeechRecognitionPolisher"
++      summary="Speech Recognition Polisher postprocessor model"/>
+   <variant name="SpeechRecognitionSmallExpert"
+       summary="Speech Recognition Small Expert base model"/>
+   <variant name="SummarizerSmallExpert"

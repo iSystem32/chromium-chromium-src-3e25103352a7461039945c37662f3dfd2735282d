@@ -1,0 +1,64 @@
+diff --git a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
+index 36c4b31d..35487e3 100644
+--- a/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
++++ b/components/optimization_guide/core/model_execution/manifest_broker/asset_ledger.cc
+@@ -28,6 +28,7 @@
+ 
+ // Keys for the ledger dictionary.
+ constexpr char kAssetIdKey[] = "asset_id";
++constexpr char kBaseModelKey[] = "base_model";
+ constexpr char kRequestedVersionKey[] = "requested_version";
+ constexpr char kInstallStateKey[] = "install_state";
+ 
+@@ -98,6 +99,10 @@
+   asset_id_ = asset_id;
+ }
+ 
++void AssetLedger::ComponentContext::SetBaseModel(OnDeviceBaseModel base_model) {
++  base_model_ = base_model;
++}
++
+ bool AssetLedger::ComponentContext::SetUninstallComplete() {
+   // A registration could be mid-flight if this was uninstalled externally.
+   // We still expect the new registration to finish in that case.
+@@ -186,6 +191,21 @@
+   if (const std::string* id = value.FindString(kAssetIdKey)) {
+     context.asset_id_ = *id;
+   }
++  std::optional<int> base_model_int = value.FindInt(kBaseModelKey);
++  std::optional<OnDeviceBaseModel> base_model =
++      base_model_int ? ConvertIntToBaseModel(*base_model_int) : std::nullopt;
++  if (base_model.has_value() && *base_model != OnDeviceBaseModel::kUnknown) {
++    context.base_model_ = *base_model;
++  } else {
++    // Fallback for persisted ledger entries written before `kBaseModelKey` was
++    // stored. Active entries are backfilled on next registration/uninstall, but
++    // already-uninstalled/retired entries are never rewritten on disk; only
++    // `GetModelInstallState()` (used by the on-device AI page action, shipping
++    // alongside this change) reads those entries directly from prefs.
++    // TODO(crbug.com/582309438): Remove once pre-existing ledger entries
++    // without `kBaseModelKey` no longer need to be recognized.
++    context.base_model_ = ConvertComponentKeyToEnum(context.asset_id_);
++  }
+   if (const std::string* v = value.FindString(kRequestedVersionKey)) {
+     context.requested_version_ = *v;
+   }
+@@ -208,6 +228,9 @@
+ base::DictValue AssetLedger::ComponentContext::ToValue() const {
+   base::DictValue dict;
+   dict.Set(kAssetIdKey, asset_id_);
++  if (base_model_ != OnDeviceBaseModel::kUnknown) {
++    dict.Set(kBaseModelKey, static_cast<int>(base_model_));
++  }
+   dict.Set(kRequestedVersionKey, requested_version_);
+   dict.Set(kInstallStateKey, static_cast<int>(install_state_));
+   return dict;
+@@ -292,7 +315,7 @@
+       continue;
+     }
+     ComponentContext context = ComponentContext::FromValue(*dict);
+-    if (ConvertComponentKeyToEnum(context.asset_id()) != model) {
++    if (context.base_model() != model) {
+       continue;
+     }
+     if (context.install_state() == ModelInstallState::kInstalled) {
